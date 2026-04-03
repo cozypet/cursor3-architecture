@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Everyone Saw Cursor 3's New Interface. Nobody Analyzed What It Replaced.</title>
+<meta name="description" content="Why VS Code's architecture breaks under agent parallelism, what built from scratch actually means, and the infrastructure decisions that make Cursor 3 possible. By Han HELOIR YAN, Ph.D.">
+<style>
+  body { font-family: Georgia, 'Times New Roman', serif; max-width: 720px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.7; }
+  h1 { font-size: 32px; line-height: 1.2; margin-bottom: 8px; }
+  h2 { font-size: 24px; margin-top: 40px; margin-bottom: 16px; }
+  h3 { font-size: 20px; margin-top: 32px; margin-bottom: 12px; }
+  p { margin-bottom: 16px; }
+  img { max-width: 100%; height: auto; margin: 24px 0; border-radius: 4px; }
+  ul, ol { margin-bottom: 16px; padding-left: 24px; }
+  li { margin-bottom: 8px; }
+  blockquote { border-left: 3px solid #d97757; margin: 24px 0; padding: 12px 20px; background: #faf0eb; }
+  code { background: #f2f1ed; padding: 2px 6px; border-radius: 3px; font-size: 0.9em; }
+  hr { border: none; border-top: 1px solid #e0ded6; margin: 40px 0; }
+  .caption { font-size: 14px; color: #5c5b55; text-align: center; margin-top: -16px; margin-bottom: 24px; font-style: italic; }
+</style>
+</head>
+<body>
+
+<h1>Everyone Saw Cursor 3's New Interface. Nobody Analyzed What It Replaced.</h1>
+<h2>Why VS Code's architecture breaks under agent parallelism, what "built from scratch" actually means, and the infrastructure decisions that make Cursor 3 possible</h2>
+
+<p>One sentence in the Cursor 3 blog post matters more than the rest combined: "We took that a step further by building this new interface from scratch, centered around agents."</p>
+
+<p>Every other feature Cursor has shipped since 2022 was built on the VS Code fork. Tab completion, Composer, Bugbot, background agents: all of them run inside the forked editor binary. The Agents Window is the first time Anysphere wrote something from the ground up. That decision wasn't about aesthetics. It was about hitting an architectural wall.</p>
+
+<p>This article explains what that wall is, why it exists, and what the resulting architecture tells you about where AI dev tooling is headed.</p>
+
+<hr>
+
+<h2>Before we start!</h2>
+<p>🦸🏻‍♀️ If this helps you ship better AI systems:</p>
+<ul>
+<li>👏 Clap 50 times (yes, you can!) — Medium's algorithm favors this, increasing visibility to others who then discover the article.</li>
+<li>🔔 Follow me on <a href="https://medium.com/@han.heloir">Medium</a>, <a href="https://www.linkedin.com/in/hanheloiryan/">LinkedIn</a> and <a href="https://medium.com/@han.heloir/about">subscribe</a> to get my latest article.</li>
+</ul>
+
+<hr>
+
+<h2>TL;DR</h2>
+<ul>
+<li><strong>VS Code's Extension Host model assumes one workspace, one human, one linear editing session.</strong> Agent fleets violate all three assumptions.</li>
+<li><strong>The Agents Window is architecturally separate from the IDE:</strong> different data model (agent sessions, not files), different execution model (multi-workspace, cloud/local migration), different review model (artifacts, not diffs).</li>
+<li><strong>The cloud agent infrastructure</strong> (Anyrun orchestrator, Firecracker VMs, artifact pipeline) was the prerequisite. The Agents Window is the control surface built on top of it.</li>
+<li><strong>The fork dependency risk</strong> (Microsoft blocking extensions in VS Code forks) made building from scratch strategically necessary, not just architecturally convenient.</li>
+<li><strong>Every major AI dev tool is solving the same architectural problem differently.</strong> The choices reveal more about product bets than feature lists do.</li>
+</ul>
+
+<hr>
+
+<h2>What VS Code Assumes About Its User</h2>
+
+<h3>The Extension Host model</h3>
+
+<p>VS Code separates concerns into three processes. The main editor process handles rendering, the file system, and the UI chrome. The Extension Host process runs all extensions in an isolated sandbox. Language Server processes handle syntax, diagnostics, and completions for specific languages.</p>
+
+<p>Extensions communicate with the editor through a constrained API. They can register commands, contribute sidebar views, provide code completions, and display diagnostic messages. What they cannot do: modify the editor's rendering pipeline directly, spawn isolated workspace instances, control process-level file system access, or manage state that persists across multiple windows.</p>
+
+<h3>The single-workspace assumption</h3>
+
+<p>VS Code opens one workspace per window. Multi-root workspaces exist, but they're a workaround, not a first-class primitive. Each window instance runs its own Extension Host with its own state. There's no shared agent coordination layer across windows.</p>
+
+<h3>The file-editor-terminal triad</h3>
+
+<p>VS Code's data model is built around files. The file tree is the primary navigation object. The editor pane displays file contents. The terminal runs commands against the file system. Everything flows through the file abstraction.</p>
+
+<h3>Where this worked for AI</h3>
+
+<p>The first two eras of AI coding fit inside this architecture. Tab completion lives in the editor pane. Chat lives in a sidebar panel. Composer mode lives in a dedicated panel with file-level diffs. All of these augment a single human editing session within a single workspace.</p>
+
+<img src="https://raw.githubusercontent.com/Cozypet/cursor3-architecture/main/images/angle_a_diagram_1.png" alt="VS Code Extension Host Architecture">
+<p class="caption">Image by Author — VS Code's three-process model. Extensions operate within the Extension Host sandbox. Designed for one human, one workspace, one linear editing session.</p>
+
+<h3>Where this breaks</h3>
+
+<p>Agent fleets violate every assumption in that architecture. You need 8 agents running in parallel across 3 repos, each with its own git worktree. Some run locally, some in cloud VMs. Sessions need to migrate between local and cloud mid-task. Agents produce screenshots, video recordings, and live previews as output.</p>
+
+<p>None of that maps to "open file, edit, save." The file abstraction is wrong. The single-workspace boundary is wrong. The Extension Host sandbox is wrong. And you can't fix this by adding more panels to VS Code.</p>
+
+<img src="https://raw.githubusercontent.com/Cozypet/cursor3-architecture/main/images/screenshot_third_era_chart.png" alt="Tab vs Agent usage chart showing 15x growth">
+<p class="caption">Screenshot source: <a href="https://cursor.com/blog/third-era">cursor.com/blog/third-era</a> — The data that motivated the architectural shift. Agent usage grew 15x in one year. Capture from the blog post.</p>
+
+<hr>
+
+<h2>What the Agents Window Actually Is</h2>
+
+<p>The Agents Window is a separate application. Not a VS Code panel. Not a sidebar. A different binary with a different data model, built from Cursor's own code, running alongside the IDE.</p>
+
+<h3>Agent sessions as the primary object</h3>
+
+<p>Open the Agents Window and the first thing you notice is what's missing: the file tree. The sidebar shows agent sessions. Each session has a status (running, completed, waiting), an execution environment (local, cloud, worktree, SSH), a repo context, and output artifacts.</p>
+
+<img src="https://raw.githubusercontent.com/Cozypet/cursor3-architecture/main/images/screenshot_agents_window.png" alt="Agents Window main interface with agent sidebar">
+<p class="caption">Screenshot source: <a href="https://cursor.com/blog/cursor-3">cursor.com/blog/cursor-3</a> — The primary object isn't a file. It's an agent session. Capture from the blog post or your own Cursor 3.</p>
+
+<h3>Multi-workspace by default</h3>
+
+<p>The Agents Window is inherently multi-repo. Agents from different repositories appear in the same sidebar. A single surface shows agents working across your entire set of codebases.</p>
+
+<img src="https://raw.githubusercontent.com/Cozypet/cursor3-architecture/main/images/screenshot_agent_tabs.png" alt="Agent Tabs in grid view">
+<p class="caption">Screenshot source: <a href="https://cursor.com/changelog/3-0">cursor.com/changelog/3-0</a> — Multiple agents in a grid. This layout mirrors CI/CD dashboards, not code editors. Capture from changelog.</p>
+
+<h3>Cloud/local session migration</h3>
+
+<p>Start an agent locally for fast iteration with Composer 2. Push it to the cloud when you need to close your laptop. Pull it back to local when you're ready to test. The session state travels with it. This is a distributed systems feature, not an editor feature.</p>
+
+<h3>Artifact-based review</h3>
+
+<p>Cloud agents don't just produce diffs. They record video of their work, capture screenshots, generate live previews, and produce structured logs. The review workflow is: look at the artifact, evaluate the result visually, give feedback or merge.</p>
+
+<img src="https://raw.githubusercontent.com/Cozypet/cursor3-architecture/main/images/screenshot_diffs_view.png" alt="New diffs view in PR-style layout">
+<p class="caption">Screenshot source: <a href="https://cursor.com/changelog/3-0">cursor.com/changelog/3-0</a> — Even when reviewing diffs, the interface looks like a GitHub PR, not an editor file comparison. Capture from changelog.</p>
+
+<h3>Design Mode</h3>
+
+<p>Toggle Design Mode with Cmd+Shift+D. Select UI elements in the integrated browser with Shift-drag. Add elements to the agent chat with Cmd+L. You're pointing at a button and describing what you want changed. An agent translates that into code.</p>
+
+<img src="https://raw.githubusercontent.com/Cozypet/cursor3-architecture/main/images/screenshot_design_mode.png" alt="Design Mode annotating browser elements">
+<p class="caption">Screenshot source: Your own Cursor 3 instance — Design Mode. You're not writing CSS. You're giving visual feedback to an agent.</p>
+
+<h3>/best-of-n: model evaluation as a workflow primitive</h3>
+
+<p>Type <code>/best-of-n sonnet, gpt, composer fix the flaky logout test</code> and Cursor spins up three separate git worktrees, runs the same prompt across Sonnet, GPT, and Composer simultaneously, then surfaces a parent agent that compares all three outputs side by side.</p>
+
+<p>The parent agent provides commentary on the differences: which implementation is cleanest, which handles edge cases better, which is most consistent with the existing codebase. You can pick the best result wholesale, or ask the parent agent to merge the strongest parts of each into a single commit.</p>
+
+<p>You configure per-project worktree setup (dependency installation, .env file copying, database migrations) through <code>.cursor/worktrees.json</code>, so each isolated worktree starts in a buildable state.</p>
+
+<p>This is a model evaluation pipeline embedded in the developer's daily workflow. Three candidates, parallel execution, comparative analysis, selective merge. That's a management pattern, not a coding pattern.</p>
+
+<img src="https://raw.githubusercontent.com/Cozypet/cursor3-architecture/main/images/angle_a_diagram_2.png" alt="Agents Window Architecture">
+<p class="caption">Image by Author — The Agents Window's data model. Agent sessions replace files as the primary abstraction. Sessions span execution environments. Artifacts replace diffs as the primary review object.</p>
+
+<hr>
+
+<h2>The Infrastructure Underneath</h2>
+
+<p>The Agents Window is the tip of the iceberg. The infrastructure that makes it possible was built over the preceding months.</p>
+
+<h3>Anyrun: the orchestrator</h3>
+
+<p>Anyrun is Cursor's Rust-based orchestrator service. When you kick off a cloud agent, Anyrun allocates a VM, clones your repo, configures the development environment, and manages the agent's lifecycle. It's built on Amazon EC2 and uses AWS Firecracker for lightweight VM isolation.</p>
+
+<p>Firecracker VMs offer sub-second cold starts and minimal memory footprint. Each agent gets a full Ubuntu environment with terminal, browser, and desktop access. The agent can install dependencies, run builds, execute tests, open a browser, navigate your app, and take screenshots. All sandboxed.</p>
+
+<h3>The artifact pipeline</h3>
+
+<p>As an agent executes, it continuously produces artifacts: screenshots of UI changes, video recordings of its testing sessions, structured logs of every tool call, and live previews. These flow through the pipeline and surface in the Agents Window as reviewable output.</p>
+
+<img src="https://raw.githubusercontent.com/Cozypet/cursor3-architecture/main/images/screenshot_cloud_agent.png" alt="Cloud agent controlling its own desktop">
+<p class="caption">Screenshot source: <a href="https://cursor.com/blog/agent-computer-use">cursor.com/blog/agent-computer-use</a> — An agent navigating a browser, testing changes inside an isolated VM. Capture from the blog post.</p>
+
+<h3>Session state management</h3>
+
+<p>When a session migrates from cloud to local, the conversation history, working tree state, and partial artifacts transfer with it. State serialization, network transfer, and environment reconciliation. A distributed systems problem.</p>
+
+<img src="https://raw.githubusercontent.com/Cozypet/cursor3-architecture/main/images/angle_a_diagram_3.png" alt="Agent Session Lifecycle">
+<p class="caption">Image by Author — From task creation to merged PR. The session can migrate between local and cloud at any point. Artifacts are produced continuously, not just at completion.</p>
+
+<hr>
+
+<h2>What Each Player Chose and Why</h2>
+
+<p>Every major AI dev tool is solving the same problem: when agents write the code, what architecture supports the developer's remaining workflow?</p>
+
+<p><strong>GitHub Copilot: the extension model.</strong> Agent features delivered through VS Code's Extension API. Advantage: zero friction. Constraint: can't manage parallel agents natively, can't migrate sessions.</p>
+
+<p><strong>Cursor IDE: the fork model.</strong> Full control over the VS Code editor binary. Advantage: deeper integration. Constraint: inherits single-workspace assumption and fork maintenance burden.</p>
+
+<p><strong>Cursor Agents Window: the from-scratch model.</strong> No VS Code dependency. Purpose-built for agent sessions, multi-workspace coordination, cloud/local hybrid. Advantage: no architectural debt. Constraint: loses mature editor features.</p>
+
+<p><strong>Claude Code: the no-UI model.</strong> Terminal-only. 1M token context window. Advantage: zero UI constraints, runs anywhere. Constraint: no visual feedback loop, harder to coordinate multiple agents visually.</p>
+
+<img src="https://raw.githubusercontent.com/Cozypet/cursor3-architecture/main/images/angle_a_diagram_4.png" alt="Four Architectural Approaches Compared">
+<p class="caption">Image by Author — Same problem, four architectures. The primary abstraction (file vs agent session vs terminal command) determines what's possible at the UI layer.</p>
+
+<img src="https://raw.githubusercontent.com/Cozypet/cursor3-architecture/main/images/screenshot_ide_and_agents.png" alt="IDE and Agents Window open simultaneously">
+<p class="caption">Screenshot source: <a href="https://cursor.com/blog/cursor-3">cursor.com/blog/cursor-3</a> — Cursor's hedge: ship both the era-two surface and the era-three surface. Capture from blog post or your own Cursor 3.</p>
+
+<p>Cursor is the only player shipping two of these approaches simultaneously. Running both in parallel is an expensive hedge, but it lets Cursor observe which surface developers gravitate toward rather than forcing a bet.</p>
+
+<hr>
+
+<h2>The Platform Strategy</h2>
+
+<p>Zoom out and the March 2026 changelog reads as a single coordinated buildout. Five releases in 28 days, each one a layer of the same stack.</p>
+
+<p><strong>March 5: Automations</strong> (triggers). <strong>March 11: Marketplace</strong> (tools). <strong>March 19: Composer 2</strong> (brain). <strong>March 25: Self-hosted cloud agents</strong> (runtime). <strong>April 2: Agents Window</strong> (surface).</p>
+
+<p>Each layer depends on the one below it. The strategic implication: Cursor controls the entire vertical. Model, runtime, tools, interface.</p>
+
+<img src="https://raw.githubusercontent.com/Cozypet/cursor3-architecture/main/images/angle_a_diagram_5.png" alt="Five-Layer Cursor Platform Stack">
+<p class="caption">Image by Author — The full Cursor stack. Five layers, built bottom-up over 28 days. Cursor owns every layer.</p>
+
+<hr>
+
+<h2>The Open Questions</h2>
+
+<p><strong>Quality at scale.</strong> 35% of Cursor's internal PRs come from agents. That's a throughput number, not a quality number. No published data on defect rates, security audit results, or long-term maintainability.</p>
+
+<p><strong>Two-surface maintenance.</strong> How long does Cursor maintain both the IDE and the Agents Window? Running two interfaces doubles the UX surface area and testing burden.</p>
+
+<p><strong>Vertical lock-in.</strong> Cursor now owns model, runtime, tools, and interface. Powerful, but creates concentration risk if Composer 2 underperforms on your codebase.</p>
+
+<p><strong>The review bottleneck.</strong> The Agents Window optimizes for creating more agent sessions. But every session still needs a human to review the output. If you can spin up 20 agents but only review 5 per hour, the bottleneck just moved.</p>
+
+<hr>
+
+<h2>Recap & Next Steps</h2>
+<ul>
+<li><strong>The Agents Window exists because VS Code's architecture couldn't accommodate agent fleets.</strong> Single workspace, Extension Host sandbox, file-centric data model: all of these break under agent parallelism.</li>
+<li><strong>The infrastructure underneath is more significant than the interface on top.</strong> Anyrun, Firecracker VMs, artifact pipeline.</li>
+<li><strong>The architectural choices across the industry</strong> reveal different bets about what the developer's job looks like in 12 months.</li>
+</ul>
+
+<p>Try this experiment: open your VS Code extension list and count how many extensions interact with AI. If the answer is more than three, you're already bumping against the constraints that made Cursor fork VS Code in the first place. The Agents Window is the next step in that same trajectory.</p>
+
+<hr>
+
+<h2>Credits & Further Reading</h2>
+<ul>
+<li><a href="https://cursor.com/blog/cursor-3">Meet the New Cursor</a> — Official Cursor 3 announcement.</li>
+<li><a href="https://cursor.com/blog/third-era">The Third Era of AI Software Development</a> — Michael Truell's thesis.</li>
+<li><a href="https://cursor.com/changelog/3-0">Cursor 3.0 Changelog</a> — Full technical details.</li>
+<li><a href="https://cursor.com/blog/agent-computer-use">Cursor Agents Can Now Control Their Own Computers</a> — Cloud agents launch.</li>
+<li><a href="https://cursor.com/blog/agent-best-practices">Best Practices for Coding with Agents</a> — Official parallel agent patterns.</li>
+<li><a href="https://medium.com/@paoloperrone/how-cursor-actually-works-c0702d5d91a9">How Cursor Actually Works</a> — Paolo Perrone's architecture deep-dive.</li>
+<li><a href="https://newsletter.pragmaticengineer.com/p/cursor">Real-world Engineering Challenges: Building Cursor</a> — Pragmatic Engineer interview.</li>
+<li><a href="https://blog.christoolivier.com/p/cursor-we-have-a-problem">Cursor, We Have a Problem</a> — VS Code fork dependency risks.</li>
+</ul>
+
+</body>
+</html>
